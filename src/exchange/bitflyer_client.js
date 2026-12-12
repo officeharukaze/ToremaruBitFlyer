@@ -30,11 +30,24 @@ export function loadApiCredentials() {
 }
 
 export function saveApiCredentials(apiKey, apiSecret) {
-  const lines = [
-    '# bitFlyer Lightning API Credentials (ローカル専用・外部共有禁止)',
-    `BITFLYER_API_KEY=${(apiKey || '').trim()}`,
-    `BITFLYER_API_SECRET=${(apiSecret || '').trim()}`
-  ];
+  const existingMap = new Map();
+  if (fs.existsSync(ENV_FILE_PATH)) {
+    for (const line of fs.readFileSync(ENV_FILE_PATH, 'utf8').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const idx = trimmed.indexOf('=');
+      if (idx !== -1) {
+        existingMap.set(trimmed.slice(0, idx).trim(), trimmed.slice(idx + 1).trim());
+      }
+    }
+  }
+  existingMap.set('BITFLYER_API_KEY', (apiKey || '').trim());
+  existingMap.set('BITFLYER_API_SECRET', (apiSecret || '').trim());
+
+  const lines = ['# Local Secrets (.env.local - 外部共有・Gitコミット禁止)'];
+  for (const [k, v] of existingMap.entries()) {
+    lines.push(`${k}=${v}`);
+  }
   fs.writeFileSync(ENV_FILE_PATH, lines.join('\n') + '\n', { mode: 0o600 });
 }
 

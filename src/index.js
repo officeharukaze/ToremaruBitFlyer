@@ -3,6 +3,7 @@ import { TradingEngine } from './engine/trading_engine.js';
 import { createDashboardServer } from './server/http_server.js';
 import { getDb, logSystemEvent } from './db/database.js';
 import { executeBacktestSuite } from './scripts/run_backtest.js';
+import { SakuraRemoteSync, loadSakuraSyncConfig } from './remote/sakura_sync.js';
 
 const PORT = Number(process.env.PORT || 3456);
 
@@ -33,12 +34,20 @@ async function bootstrap() {
 
   engine.start();
 
+  const sakuraSync = new SakuraRemoteSync(engine);
+  const sakuraCfg = loadSakuraSyncConfig();
+  if (sakuraCfg.enabled) {
+    sakuraSync.start(60000);
+    console.log(`[Sync] さくらリモートSQLite＆スマホモニター自動同期: 有効 (${sakuraCfg.syncUrl})`);
+  }
+
   await createDashboardServer({ engine, restClient, marketFeed, port: PORT });
   console.log(`[4/4] 運用管理Webダッシュボード起動完了: http://localhost:${PORT}`);
   logSystemEvent('INFO', 'SYSTEM', `システム起動完了 — ダッシュボード http://localhost:${PORT}`);
 
   const shutdown = () => {
     console.log('\nシステムを安全にシャットダウンしています...');
+    sakuraSync.stop();
     engine.stop();
     marketFeed.stop();
     process.exit(0);
