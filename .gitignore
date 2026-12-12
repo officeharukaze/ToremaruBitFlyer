@@ -1,0 +1,17 @@
+# API Keys & Secrets (絶対にコミット禁止)
+.env
+.env.*
+*.pem
+*.key
+
+# Local SQLite Database & Runtime Logs
+data/
+*.db
+*.db-shm
+*.db-wal
+logs/
+*.log
+
+# Dependencies & OS files
+node_modules/
+.DS_Store

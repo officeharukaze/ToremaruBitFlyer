@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>bitFlyer 自動売買運用管理ダッシュボード (BTC / ETH / XRP / XLM)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">bF</div>
+      <div>
+        <h1>bitFlyer 現物4銘柄 自動売買システム</h1>
+        <p class="subtitle">BTC_JPY ・ ETH_JPY ・ XRP_JPY ・ XLM_JPY ｜ 手数料・板スプレッド考慮クオンツ運用基盤</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <span id="modeBadge" class="badge badge-paper">PAPER TRADING</span>
+      <span id="wsBadge" class="badge badge-ws">WS 接続確認中...</span>
+      <span id="regimeBadge" class="badge badge-neutral">相場判定中...</span>
+      <button id="toggleAutoBtn" class="btn btn-outline">自動売買: ON</button>
+      <button id="emergencyStopBtn" class="btn btn-danger">緊急停止・全決済</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="monitor">📊 リアルタイム運用モニター</button>
+    <button class="tab" data-tab="lab">🧪 戦略比較＆バックテスト実験室</button>
+    <button class="tab" data-tab="trades">📜 約定履歴・システムログ</button>
+    <button class="tab" data-tab="settings">⚙️ リスク管理・本番API設定</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: LIVE MONITOR -->
+    <section id="tab-monitor" class="tab-panel active">
+      <div class="session-bar card" style="margin-bottom: 16px;">
+        <div class="session-bar-top">
+          <div>
+            <h3>💰 ペーパートレード 初期資金 ＆ 開始日時 設定</h3>
+            <p class="muted-small" id="sessionStatusCaption">
+              過去の日時を指定すると「その日時から現在までの売買を再現した状態」でそのままリアルタイム運用へ引き継ぎます。未来の日時を指定すると開始予約になります。
+            </p>
+          </div>
+          <span id="currentSessionBadge" class="small-pill pill-bull">運用中</span>
+        </div>
+        <div class="session-controls">
+          <div class="session-field">
+            <label>初期資金 (円)</label>
+            <div class="inline-group">
+              <input type="number" id="sessionCapitalInput" value="300000" min="10000" step="10000" />
+              <button type="button" class="chip-btn" onclick="setCapitalPreset(100000)">10万</button>
+              <button type="button" class="chip-btn" onclick="setCapitalPreset(300000)">30万</button>
+              <button type="button" class="chip-btn" onclick="setCapitalPreset(500000)">50万</button>
+              <button type="button" class="chip-btn" onclick="setCapitalPreset(1000000)">100万</button>
+            </div>
+          </div>
+
+          <div class="session-field">
+            <label>開始日時 (過去再現・現在・未来予約)</label>
+            <div class="inline-group">
+              <input type="datetime-local" id="sessionStartInput" />
+              <button type="button" class="chip-btn" onclick="setStartPresetDays(0)">今すぐ(現在)</button>
+              <button type="button" class="chip-btn" onclick="setStartPresetDays(30)">30日前〜</button>
+              <button type="button" class="chip-btn" onclick="setStartPresetDays(90)">90日前〜</button>
+              <button type="button" class="chip-btn" onclick="setStartPresetDays(180)">180日前〜</button>
+            </div>
+          </div>
+
+          <button type="button" id="applySessionBtn" class="btn btn-primary">初期資金・開始日時を適用</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid" id="primaryKpiGrid">
+        <!-- Populated dynamically -->
+      </div>
+
+      <div class="section-header">
+        <h2>bitFlyer リアルタイム市場＆シグナル準備度（クリックでチャート切替）</h2>
+        <span id="lastUpdatedText" class="muted-text">更新待機中...</span>
+      </div>
+      <div class="market-grid" id="marketCardsGrid">
+        <!-- 4 coin cards -->
+      </div>
+
+      <div class="chart-board-layout">
+        <div class="card chart-card">
+          <div class="card-header">
+            <h3 id="candleChartTitle">BTC_JPY ローソク足 ＋ EMA50 / EMA200</h3>
+            <div class="chart-tf-group">
+              <button class="chip-btn active" data-chart-tf="1hour">1時間足</button>
+              <button class="chip-btn" data-chart-tf="15min">15分足</button>
+              <button class="chip-btn" data-chart-tf="4hour">4時間足</button>
+            </div>
+          </div>
+          <canvas id="candleCanvas" width="900" height="320"></canvas>
+          <div class="chart-legend">
+            <span><i class="dot" style="background:#38bdf8"></i>短期EMA(50)</span>
+            <span><i class="dot" style="background:#f59e0b"></i>長期EMA(200)</span>
+            <span><i class="dot" style="background:#22c55e"></i>陽線</span>
+            <span><i class="dot" style="background:#ef4444"></i>陰線</span>
+          </div>
+        </div>
+
+        <div class="card board-card">
+          <div class="card-header">
+            <h3 id="orderbookTitle">BTC_JPY リアルタイム板気配</h3>
+            <span id="orderbookSpreadBadge" class="small-pill">Spread --%</span>
+          </div>
+          <div id="orderbookContainer" class="orderbook-box"></div>
+
+          <div class="manual-test-box">
+            <h4>ペーパートレード即時発注テスト</h4>
+            <p class="muted-small">現在のbitFlyer実板データ（VWAP滑り＋手数料）で仮想発注・決済挙動をテストできます</p>
+            <div class="manual-row">
+              <select id="manualProduct">
+                <option value="BTC_JPY">BTC_JPY</option>
+                <option value="ETH_JPY">ETH_JPY</option>
+                <option value="XRP_JPY">XRP_JPY</option>
+                <option value="XLM_JPY">XLM_JPY</option>
+              </select>
+              <select id="manualOrderType">
+                <option value="MARKET">成行買い (板VWAP)</option>
+                <option value="LIMIT">指値買い (LIMIT)</option>
+              </select>
+            </div>
+            <div class="manual-row">
+              <input type="number" id="manualBudget" value="30000" min="5000" step="5000" placeholder="金額 (円)" />
+              <input type="number" id="manualLimitPrice" placeholder="指値価格 (任意)" style="display:none;" />
+              <button id="manualBuyBtn" class="btn btn-primary">仮想買いテスト発注</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="two-col-grid">
+        <div class="card">
+          <div class="card-header">
+            <h3>保有ポジション一覧（全戦略・Bid保守評価・手数料控除後）</h3>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>戦略</th>
+                  <th>銘柄</th>
+                  <th>数量</th>
+                  <th>取得単価</th>
+                  <th>現在Bid</th>
+                  <th>損切 / 利確ライン</th>
+                  <th>純含み損益(手数料込)</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="positionsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>待機中の指値注文 (OPEN ORDERS)</h3>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>戦略</th>
+                  <th>銘柄</th>
+                  <th>区分</th>
+                  <th>指値価格</th>
+                  <th>数量</th>
+                  <th>有効期限</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="openOrdersTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: STRATEGY LAB & BACKTEST -->
+    <section id="tab-lab" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>リアルタイム・ペーパートレード 8戦略並列比較リーダーボード</h3>
+            <p class="muted-small">NotebookLM知見統合を含む8つのクオンツ戦略がbitFlyerリアルタイム市場データ上で同時にペーパートレード検証を行っています。「主力に設定」で本番採用候補を切り替えられます。</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>順位 / 戦略名</th>
+                <th>状態</th>
+                <th>総資産評価額</th>
+                <th>純損益 (手数料控除後)</th>
+                <th>現金余力</th>
+                <th>保有数</th>
+                <th>勝率 (勝/総数)</th>
+                <th>累計手数料</th>
+                <th>最大DD</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="strategyLeaderboardBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 18px;">
+        <div class="card-header">
+          <div>
+            <h3>履歴データ・バックテスト実験シミュレータ（手数料・銘柄別スプレッド完全考慮）</h3>
+            <p class="muted-small">保存済みの日本円ローソク足データ（71,500本超）を使い、手数料率や期間を変えて全8戦略と「4銘柄均等ガチホ(Buy&amp;Hold)」を即座に比較検証できます。</p>
+          </div>
+        </div>
+
+        <div class="bt-controls">
+          <label>時間足
+            <select id="btTimeframe">
+              <option value="1hour" selected>1時間足 (標準)</option>
+              <option value="4hour">4時間足 (長期)</option>
+              <option value="15min">15分足 (短期)</option>
+            </select>
+          </label>
+          <label>開始日時 (任意・未指定時は日数指定)
+            <input type="datetime-local" id="btStartInput" />
+          </label>
+          <label>終了日時 (任意・未指定時は現在)
+            <input type="datetime-local" id="btEndInput" />
+          </label>
+          <label>または直近日数
+            <input type="number" id="btDays" value="180" min="7" max="730" style="width:90px" />
+          </label>
+          <label>初期資金 (円)
+            <input type="number" id="btCapital" value="300000" min="10000" step="10000" style="width:125px" />
+          </label>
+          <label>片道手数料率 (%)
+            <input type="number" id="btFeePct" value="0.15" min="0.00" max="0.30" step="0.01" style="width:95px" />
+          </label>
+          <button id="runBacktestBtn" class="btn btn-primary">バックテスト実行</button>
+        </div>
+
+        <canvas id="backtestCanvas" width="1100" height="330" style="margin-top:12px;"></canvas>
+
+        <div class="table-wrap" style="margin-top: 14px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>戦略名</th>
+                <th>最終資産</th>
+                <th>純リターン</th>
+                <th>4銘柄ガチホ基準</th>
+                <th>対市場超過収益 (α)</th>
+                <th>最大DD</th>
+                <th>勝率</th>
+                <th>PF</th>
+                <th>Sharpe</th>
+                <th>取引数 (支払手数料)</th>
+              </tr>
+            </thead>
+            <tbody id="backtestResultsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: TRADES & LOGS -->
+    <section id="tab-trades" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h3>約定履歴一覧（買いエントリー・売り決済・手数料・純損益）</h3>
+          <a href="/api/trades.csv" class="btn btn-outline">CSVダウンロード</a>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>日時</th>
+                <th>モード</th>
+                <th>戦略</th>
+                <th>銘柄</th>
+                <th>売買</th>
+                <th>価格</th>
+                <th>数量</th>
+                <th>約定代金</th>
+                <th>手数料</th>
+                <th>確定純損益</th>
+                <th>シグナル根拠</th>
+              </tr>
+            </thead>
+            <tbody id="tradesTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 18px;">
+        <div class="card-header">
+          <h3>システム稼働・リスク管理イベントログ</h3>
+        </div>
+        <div id="systemLogsBox" class="logs-box"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS & LIVE API -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="two-col-grid">
+        <div class="card">
+          <div class="card-header">
+            <h3>資金・リスク管理パラメーター設定</h3>
+          </div>
+          <form id="configForm" class="form-grid">
+            <label>メイン判定時間足
+              <select id="cfgTimeframe">
+                <option value="1hour">1時間足 (手数料負け防止・推奨)</option>
+                <option value="4hour">4時間足 (スイング長期)</option>
+                <option value="15min">15分足 (短期高ボラ時向け)</option>
+              </select>
+            </label>
+            <label>想定片道手数料率 (%) ※bitFlyer現物初期 0.15%
+              <input type="number" id="cfgFeePct" step="0.01" min="0.01" max="0.30" />
+            </label>
+            <label>日次最大損失リミット (%) ※到達で当日自動停止
+              <input type="number" id="cfgMaxDailyLoss" step="0.5" min="1.0" max="20.0" />
+            </label>
+            <label>最大ドローダウン遮断 (%) ※サーキットブレーカー
+              <input type="number" id="cfgMaxDd" step="0.5" min="2.0" max="35.0" />
+            </label>
+            <label>総資金に対する最大投資比率 (%)
+              <input type="number" id="cfgMaxTotalExp" step="5" min="20" max="98" />
+            </label>
+            <label>1銘柄あたりの最大配分比率 (%)
+              <input type="number" id="cfgMaxCoinExp" step="5" min="15" max="90" />
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">リスク設定を保存</button>
+            </div>
+          </form>
+
+          <hr class="divider" />
+          <h4>ペーパートレード口座の初期資金変更・リセット</h4>
+          <div class="manual-row" style="margin-top:8px;">
+            <input type="number" id="resetCapitalInput" value="300000" min="50000" step="50000" />
+            <button id="resetPaperBtn" class="btn btn-outline">全戦略のペーパー口座をリセット</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>bitFlyer Lightning API連携 ＆ 本番運用モード切替</h3>
+          </div>
+          <div class="alert-box">
+            <strong>安全な段階的移行プロセス：</strong><br />
+            1. まずは現在の <strong>PAPER TRADING</strong> モードで数日〜数週間稼働させ、手数料控除後の純損益を検証してください。<br />
+            2. 本番移行時は bitFlyer Lightning の「API」画面から<strong>「資産残高を取得」「新規注文を出す」「注文をキャンセルする」</strong>のみにチェックを入れたAPIキーを発行してください（<strong>日本円出金・仮想通貨送付権限は絶対に付与しないでください</strong>）。
+          </div>
+
+          <form id="apiCredsForm" class="form-grid" style="margin-top:12px;">
+            <label>bitFlyer API Key
+              <input type="password" id="bfApiKey" placeholder="API Key を入力 (.env.local にローカル保存)" autocomplete="off" />
+            </label>
+            <label>bitFlyer API Secret
+              <input type="password" id="bfApiSecret" placeholder="API Secret を入力" autocomplete="off" />
+            </label>
+            <div class="manual-row">
+              <button type="submit" class="btn btn-primary">APIキーを保存</button>
+              <button type="button" id="testApiBtn" class="btn btn-outline">接続＆実残高・実手数料率テスト</button>
+            </div>
+          </form>
+          <div id="apiTestResult" class="api-test-output"></div>
+
+          <hr class="divider" />
+          <h4>運用モード切替（PAPER ⇔ LIVE）</h4>
+          <p class="muted-small">LIVEモードでは「主力設定された1戦略」のみが実際のbitFlyer口座へ発注し、他4戦略は引き続きバックグラウンドでペーパー比較検証を継続します。</p>
+          <div class="manual-row" style="margin-top:10px;">
+            <button id="switchPaperBtn" class="btn btn-outline">PAPER（仮想取引）モードにする</button>
+            <button id="switchLiveBtn" class="btn btn-danger">LIVE（本番実発注）モードへ切替</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

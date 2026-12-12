@@ -1,0 +1,12 @@
+{
+  "name": "bitflyer-auto-trader",
+  "version": "1.0.0",
+  "description": "bitFlyer Spot (BTC/ETH/XRP/XLM) Multi-Strategy Paper & Live Auto-Trading System",
+  "type": "module",
+  "scripts": {
+    "start": "node --no-warnings src/index.js",
+    "backtest": "node --no-warnings src/scripts/run_backtest.js",
+    "sync-data": "node --no-warnings src/scripts/sync_historical.js",
+    "test": "node --no-warnings src/scripts/self_test.js"
+  }
+}
