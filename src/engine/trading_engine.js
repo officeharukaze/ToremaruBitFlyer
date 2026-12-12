@@ -509,23 +509,34 @@ export class TradingEngine {
         logSystemEvent('ERROR', 'LIVE_ORDER', 'LIVEモードですがAPIキーが未設定のため発注をブロックしました');
         return { ok: false, error: 'bitFlyer APIキーが未設定です' };
       }
+      // Verify actual available JPY balance on bitFlyer before placing LIVE buy order
+      const liveBals = await this.rest.getBalance();
+      const jpyRow = Array.isArray(liveBals) ? liveBals.find((b) => b.currency_code === 'JPY') : null;
+      const realAvailJpy = Number(jpyRow?.available || 0);
+      const effectiveBudget = Math.min(allowedBudget, realAvailJpy * 0.995);
+      const liveSize = floorSize(code, effectiveBudget / (refPrice * (1 + cfg.feeRate)));
+      if (liveSize < mkt.minSize) {
+        const msg = `bitFlyer実口座の利用可能日本円 (¥${Math.round(realAvailJpy).toLocaleString()}) が最小発注額に満たないため買い発注を見送りました`;
+        logSystemEvent('WARN', 'LIVE_ORDER', msg);
+        return { ok: false, error: msg };
+      }
       const resp = await this.rest.sendChildOrder({
         productCode: code,
         childOrderType: orderType,
         side: 'BUY',
         price: orderType === 'LIMIT' ? refPrice : undefined,
-        size,
+        size: liveSize,
         minuteToExpire: 20
       });
       const acceptanceId = resp.child_order_acceptance_id;
-      logSystemEvent('INFO', 'LIVE_ORDER', `[本番発注] BUY ${code} ${size} (${orderType}) ID=${acceptanceId}`);
+      logSystemEvent('INFO', 'LIVE_ORDER', `[本番発注] BUY ${code} ${liveSize} (${orderType}) ID=${acceptanceId}`);
 
       if (orderType === 'MARKET') {
-        const estFill = roundPrice(code, this.feed.estimateMarketFillPrice(code, 'BUY', size));
-        this.recordBuyPosition(strategyId, code, size, estFill, 'MARKET', sig.reason, meta, cfg, 'LIVE');
-        return { ok: true, mode: 'LIVE', fillPrice: estFill, size };
+        const estFill = roundPrice(code, this.feed.estimateMarketFillPrice(code, 'BUY', liveSize));
+        this.recordBuyPosition(strategyId, code, liveSize, estFill, 'MARKET', sig.reason, meta, cfg, 'LIVE');
+        return { ok: true, mode: 'LIVE', fillPrice: estFill, size: liveSize };
       } else {
-        const reserveJpy = size * refPrice * (1 + cfg.feeRate);
+        const reserveJpy = liveSize * refPrice * (1 + cfg.feeRate);
         db.prepare(`UPDATE strategy_accounts SET reserved_cash_jpy = reserved_cash_jpy + ? WHERE strategy_id = ?`)
           .run(reserveJpy, strategyId);
         db.prepare(`
@@ -533,8 +544,8 @@ export class TradingEngine {
             order_id, strategy_id, mode, product_code, side, order_type, price, size,
             status, reason, exchange_acceptance_id, expires_at, meta_json, created_at, updated_at
           ) VALUES (?, ?, 'LIVE', ?, 'BUY', 'LIMIT', ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)
-        `).run(orderId, strategyId, code, refPrice, size, sig.reason, acceptanceId, now + 20 * 60000, JSON.stringify(meta), now, now);
-        return { ok: true, mode: 'LIVE', orderId, status: 'OPEN', price: refPrice, size };
+        `).run(orderId, strategyId, code, refPrice, liveSize, sig.reason, acceptanceId, now + 20 * 60000, JSON.stringify(meta), now, now);
+        return { ok: true, mode: 'LIVE', orderId, status: 'OPEN', price: refPrice, size: liveSize };
       }
     }
 

@@ -258,19 +258,40 @@ export function createDashboardServer({ engine, restClient, marketFeed, port = 3
 
       if (pathname === '/api/test-live-connection' && req.method === 'GET') {
         try {
-          const [permissions, balances, btcFee] = await Promise.all([
-            restClient.getPermissions(),
-            restClient.getBalance(),
-            restClient.getTradingCommission('BTC_JPY')
-          ]);
-          const relevantBalances = Array.isArray(balances)
-            ? balances.filter((b) => ['JPY', 'BTC', 'ETH', 'XRP', 'XLM'].includes(b.currency_code))
+          const permissions = await restClient.getPermissions();
+          const permSet = new Set(Array.isArray(permissions) ? permissions : []);
+
+          const balances = permSet.has('/v1/me/getbalance')
+            ? await restClient.getBalance()
             : [];
+
+          let btcCommissionRate = null;
+          if (permSet.has('/v1/me/gettradingcommission')) {
+            const btcFee = await restClient.getTradingCommission('BTC_JPY').catch(() => null);
+            if (btcFee?.commission_rate != null) btcCommissionRate = btcFee.commission_rate;
+          }
+
+          const hasDangerousWithdraw = Array.from(permSet).some(
+            (p) => p.includes('withdraw') || p.includes('sendcoin')
+          );
+          const hasRequiredTradingPerms =
+            permSet.has('/v1/me/getbalance') &&
+            permSet.has('/v1/me/sendchildorder') &&
+            permSet.has('/v1/me/cancelchildorder');
+
+          const relevantBalances = Array.isArray(balances)
+            ? balances.filter((b) => ['JPY', 'BTC', 'ETH', 'XRP', 'XLM', 'SHIB', 'GRT'].includes(b.currency_code) && (b.currency_code === 'JPY' || b.amount > 0))
+            : [];
+
           return sendJson(res, 200, {
             ok: true,
             permissions,
+            hasRequiredTradingPerms,
+            hasDangerousWithdraw,
+            hasChildOrdersReadPerm: permSet.has('/v1/me/getchildorders'),
             balances: relevantBalances,
-            btcCommissionRate: btcFee?.commission_rate
+            btcCommissionRate,
+            fallbackFeeRate: getSystemConfig().feeRate
           });
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: err.message });

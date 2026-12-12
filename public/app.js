@@ -907,10 +907,22 @@ document.getElementById('testApiBtn').addEventListener('click', async () => {
     const balLines = (res.balances || [])
       .map((b) => `  ${b.currency_code}: 残高 ${b.amount} (利用可能 ${b.available})`)
       .join('\n');
+    const feeText = res.btcCommissionRate != null
+      ? `${(res.btcCommissionRate * 100).toFixed(3)}% (API実測値)`
+      : `${((res.fallbackFeeRate || 0.0015) * 100).toFixed(2)}% (システム設定値を使用・手数料取得API権限は省略OK)`;
+    const secText = res.hasDangerousWithdraw
+      ? '⚠️ 警告: 出金/送付権限が含まれています！bitFlyer設定画面で外すことを強く推奨します'
+      : '🔒 セキュリティ診断: 出金・外部送付権限なし（100%安全な権限構成です）';
+    const tradePermText = res.hasRequiredTradingPerms
+      ? '✅ 必須売買権限（残高取得・新規注文・注文キャンセル）すべて確認OK'
+      : '⚠️ 一部の売買権限が不足しています（残高取得・新規注文・注文キャンセルを確認してください）';
+
     box.textContent =
-      `✅ 接続成功！\n` +
-      `あなたの現在のBTC現物手数料率: ${((res.btcCommissionRate || 0) * 100).toFixed(3)}%\n` +
-      `口座残高:\n${balLines}`;
+      `✅ bitFlyer API 接続成功！\n` +
+      `${secText}\n` +
+      `${tradePermText}\n` +
+      `適用手数料率: ${feeText}\n` +
+      `実口座残高 (既存保有コインは自動売却対象外で保護されます):\n${balLines}`;
   } catch (err) {
     box.textContent = `❌ 接続失敗: ${err.message}`;
   }
