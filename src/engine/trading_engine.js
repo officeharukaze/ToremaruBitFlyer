@@ -318,6 +318,17 @@ export class TradingEngine {
       const strategy = STRATEGY_MAP[acc.strategy_id];
       if (!strategy) continue;
 
+      // Refresh resting LIMIT ambush orders on each new bar if strategy opts in
+      if (strategy.refreshOpenOrdersEachBar) {
+        const staleOrders = db.prepare(
+          `SELECT * FROM open_orders WHERE strategy_id = ? AND status = 'OPEN'`
+        ).all(acc.strategy_id);
+        for (const ord of staleOrders) {
+          await this.cancelOpenOrder(ord, '次足確定に伴う待ち伏せ指値価格の再計算・更新');
+        }
+      }
+      const freshAcc = db.prepare(`SELECT * FROM strategy_accounts WHERE strategy_id = ?`).get(acc.strategy_id) || acc;
+
       const posRows = db.prepare(`SELECT * FROM positions WHERE strategy_id = ?`).all(acc.strategy_id);
       const posMap = {};
       for (const p of posRows) {
@@ -328,14 +339,14 @@ export class TradingEngine {
         };
       }
 
-      const eqInfo = this.calculateAccountEquity(acc);
+      const eqInfo = this.calculateAccountEquity(freshAcc);
       const signals = strategy.onBar({
         timestamp: closedBarTs,
         timeframe: cfg.candleTimeframe,
         featuresByProduct,
         idxByProduct: closedIdxByProduct,
         positions: posMap,
-        cash: acc.cash_jpy - acc.reserved_cash_jpy,
+        cash: freshAcc.cash_jpy - freshAcc.reserved_cash_jpy,
         equity: eqInfo.equityJpy,
         feeRate: cfg.feeRate,
         state: this.strategyRuntimeStates[acc.strategy_id],
@@ -520,13 +531,14 @@ export class TradingEngine {
         logSystemEvent('WARN', 'LIVE_ORDER', msg);
         return { ok: false, error: msg };
       }
+      const expireMins = sig.expireMinutes || 20;
       const resp = await this.rest.sendChildOrder({
         productCode: code,
         childOrderType: orderType,
         side: 'BUY',
         price: orderType === 'LIMIT' ? refPrice : undefined,
         size: liveSize,
-        minuteToExpire: 20
+        minuteToExpire: expireMins
       });
       const acceptanceId = resp.child_order_acceptance_id;
       logSystemEvent('INFO', 'LIVE_ORDER', `[本番発注] BUY ${code} ${liveSize} (${orderType}) ID=${acceptanceId}`);
@@ -544,7 +556,7 @@ export class TradingEngine {
             order_id, strategy_id, mode, product_code, side, order_type, price, size,
             status, reason, exchange_acceptance_id, expires_at, meta_json, created_at, updated_at
           ) VALUES (?, ?, 'LIVE', ?, 'BUY', 'LIMIT', ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)
-        `).run(orderId, strategyId, code, refPrice, liveSize, sig.reason, acceptanceId, now + 20 * 60000, JSON.stringify(meta), now, now);
+        `).run(orderId, strategyId, code, refPrice, liveSize, sig.reason, acceptanceId, now + expireMins * 60000, JSON.stringify(meta), now, now);
         return { ok: true, mode: 'LIVE', orderId, status: 'OPEN', price: refPrice, size: liveSize };
       }
     }
@@ -557,6 +569,7 @@ export class TradingEngine {
         this.recordBuyPosition(strategyId, code, size, vwapFill, 'LIMIT_IMMEDIATE', sig.reason, meta, cfg, 'PAPER');
         return { ok: true, mode: 'PAPER', fillPrice: vwapFill, size };
       }
+      const expireMins = sig.expireMinutes || 25;
       const reserveJpy = size * refPrice * (1 + cfg.feeRate);
       db.prepare(`UPDATE strategy_accounts SET reserved_cash_jpy = reserved_cash_jpy + ? WHERE strategy_id = ?`)
         .run(reserveJpy, strategyId);
@@ -565,7 +578,7 @@ export class TradingEngine {
           order_id, strategy_id, mode, product_code, side, order_type, price, size,
           status, reason, exchange_acceptance_id, expires_at, meta_json, created_at, updated_at
         ) VALUES (?, ?, 'PAPER', ?, 'BUY', 'LIMIT', ?, ?, 'OPEN', ?, NULL, ?, ?, ?, ?)
-      `).run(orderId, strategyId, code, refPrice, size, sig.reason, now + 25 * 60000, JSON.stringify(meta), now, now);
+      `).run(orderId, strategyId, code, refPrice, size, sig.reason, now + expireMins * 60000, JSON.stringify(meta), now, now);
 
       logSystemEvent('INFO', 'PAPER_ORDER', `[指値待機] ${strategyId} BUY ${code} ${size} @ ¥${refPrice}`);
       return { ok: true, mode: 'PAPER', orderId, status: 'OPEN', price: refPrice, size };

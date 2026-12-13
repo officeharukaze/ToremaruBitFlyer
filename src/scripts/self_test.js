@@ -62,7 +62,7 @@ async function runSelfTest() {
   engine.resetPaperAccounts(300000);
   db.prepare(`DELETE FROM backtest_runs`).run();
   const bt = executeBacktestSuite({ timeframe: '1hour', days: 180, initialCapital: 300000, feeRate: 0.0015, saveToDb: true });
-  assert.ok(bt.results.length === 8, 'Should produce 8 strategy backtest results');
+  assert.ok(bt.results.length === 10, 'Should produce 10 strategy backtest results');
   console.log(`✓ 180日バックテストDB初期シード完了 (トップ戦略: ${bt.results[0].strategyName} ${bt.results[0].netReturnPct}%)`);
   console.log('=== 全セルフテスト正常合格 ===');
 }

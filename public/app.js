@@ -618,7 +618,7 @@ function drawBacktestEquityChart(results) {
   const H = canvas.height;
   ctx.clearRect(0, 0, W, H);
 
-  const colors = ['#f43f5e', '#10b981', '#22c55e', '#06b6d4', '#3b82f6', '#f59e0b', '#a855f7', '#ec4899'];
+  const colors = ['#f43f5e', '#fb923c', '#10b981', '#22c55e', '#06b6d4', '#38bdf8', '#3b82f6', '#f59e0b', '#a855f7', '#ec4899'];
   const padL = 16;
   const padR = 85;
   const padT = 24;
@@ -691,13 +691,15 @@ function drawBacktestEquityChart(results) {
     });
     ctx.stroke();
 
-    // Legend top strip
-    ctx.fillStyle = colors[sIdx % colors.length];
-    ctx.font = '10px sans-serif';
-    ctx.fillText(`■ ${r.strategyName.slice(0, 9)}`, padL + sIdx * 116, 15);
+    // Legend top strip (top 6 labels to stay crisp)
+    if (sIdx < 6) {
+      ctx.fillStyle = colors[sIdx % colors.length];
+      ctx.font = '10px sans-serif';
+      ctx.fillText(`■ ${r.strategyName.slice(0, 10)}`, padL + sIdx * 145, 15);
+    }
   });
   ctx.fillStyle = '#94a3b8';
-  ctx.fillText('-- ガチホ', padL + results.length * 116, 15);
+  ctx.fillText('-- ガチホ基準', padL + 6 * 145, 15);
 }
 
 // Event Listeners

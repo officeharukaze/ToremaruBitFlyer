@@ -864,11 +864,196 @@ const notebookLmQuirkChampionStrategy = {
   }
 };
 
+/**
+ * Strategy 9: フラッシュ下ヒゲ待ち伏せ指値網 (Aggressive Pure-Limit Ambush Net)
+ * Unconventional 100% Limit-In -> Limit-Out strategy:
+ *  - Instead of waiting for candle closes and buying with Market orders, continuously posts deep resting LIMIT BUY traps
+ *    (-2.8 * ATR / minimum -2.6% ~ -3.5% below current price & below Bollinger Lower Band) to catch sudden flash-liquidation wicks
+ *    at zero spread cost, then places a +3.4% ~ +4.8% LIMIT SELL Take-Profit (with +2.5% Breakeven Stop lock).
+ *  - Pauses traps only during active macro waterfalls (24h < -8% or 72h < -18%).
+ */
+const flashWickLimitNetStrategy = {
+  id: 'flash_wick_limit_net',
+  name: '⑨ フラッシュ下ヒゲ待ち伏せ指値網',
+  description: '成行を一切使わず、現在値の-2.6〜-3.5%下（-2.8ATR＆BB下限外）に常時「待ち伏せ指値買い(LIMIT)」の網を張って瞬間的なストップ狩り下ヒゲだけを捕獲し、+3.4〜+4.8%上の指値売りでスプレッド負けゼロで抜く変わり種戦略',
+  refreshOpenOrdersEachBar: true,
+  createInitialState: () => ({ cooldownUntil: {} }),
+  onBar({ timestamp, timeframe, featuresByProduct, idxByProduct, positions, cash, equity, state }) {
+    const signals = [];
+    const activeCount = Object.keys(positions).length;
+    if (activeCount >= 3 || cash < equity * 0.15) return signals;
+
+    const ttlMinutes = timeframe === '15min' ? 15 : timeframe === '4hour' ? 240 : 60;
+    const holdBars = timeframe === '15min' ? 72 : timeframe === '4hour' ? 14 : 36;
+
+    const candidates = [];
+    for (const code of ['XRP_JPY', 'XLM_JPY', 'ETH_JPY', 'BTC_JPY']) {
+      if (positions[code]) continue;
+      if ((state.cooldownUntil[code] || 0) > timestamp) continue;
+      const f = featuresByProduct[code];
+      const i = idxByProduct[code];
+      if (i < 210) continue;
+
+      const close = f.closes[i];
+      const atr = f.atr14[i];
+      // Guard against sustained macro waterfall crash
+      if (f.roc24[i] < -8.0 || f.roc72[i] < -18.0) continue;
+
+      const minDipPct = code === 'BTC_JPY' ? 0.026 : 0.035;
+      const dipPrice = Math.min(f.bb20.lower[i] * 0.992, close - atr * 2.8, close * (1 - minDipPct));
+      const tpMult = code === 'BTC_JPY' ? 1.034 : 1.048;
+      const dropFromNowPct = ((close - dipPrice) / close) * 100;
+
+      candidates.push({
+        code,
+        priority: (atr / close) * 100,
+        dipPrice,
+        tpPrice: dipPrice * tpMult,
+        stopPrice: dipPrice * (code === 'BTC_JPY' ? 0.955 : 0.942),
+        bePrice: dipPrice * 1.025,
+        atr,
+        dropFromNowPct,
+        tpPct: (tpMult - 1) * 100
+      });
+    }
+
+    candidates.sort((a, b) => b.priority - a.priority);
+    let availCash = cash;
+    let slots = 3 - activeCount;
+
+    for (const c of candidates) {
+      if (slots <= 0) break;
+      const alloc = Math.min(equity * 0.32, availCash * 0.95);
+      if (alloc < 6000) continue;
+
+      signals.push({
+        productCode: c.code,
+        side: 'BUY',
+        orderType: 'LIMIT',
+        limitPrice: c.dipPrice,
+        expireMinutes: ttlMinutes,
+        budgetJpy: alloc,
+        atr: c.atr,
+        stopLossPrice: c.stopPrice,
+        takeProfitPrice: c.tpPrice,
+        breakevenTriggerPrice: c.bePrice,
+        maxHoldBars: holdBars,
+        reason: `[指値待ち伏せ網] 現在値-${c.dropFromNowPct.toFixed(1)}%下ヒゲ捕獲 ➔ +${c.tpPct.toFixed(1)}%指値利確`
+      });
+      availCash -= alloc;
+      slots--;
+    }
+
+    return signals;
+  }
+};
+
+/**
+ * Strategy 10: 4銘柄連動ズレ・サヤ取り指値 (Cross-Sectional Dispersion Limit Arb)
+ * Statistical Arbitrage for Spot:
+ *  - Monitors the 12-bar return of the 4-coin basket (BTC, ETH, XRP, XLM).
+ *  - When the overall market is stable/bullish, but 1 coin temporarily lags the basket average by -2.2%+ without structural breakdown,
+ *    places a passive LIMIT BUY (-0.4% below close) and exits via LIMIT SELL once the laggard snaps back to the basket!
+ */
+const crossSectionalArbLimitStrategy = {
+  id: 'cross_sectional_arb_limit',
+  name: '⑩ 4銘柄連動ズレ・サヤ取り指値',
+  description: '相場全体は堅調なのに1銘柄だけ一時的に-2.2%以上出遅れた「連動の歪み（売られすぎ乖離）」を検知して指値買いし、他3銘柄の平均へサヤが戻った所で指値利確するクオンツ統計裁定型の変わり種戦略',
+  refreshOpenOrdersEachBar: true,
+  createInitialState: () => ({ cooldownUntil: {} }),
+  onBar({ timestamp, timeframe, featuresByProduct, idxByProduct, positions, cash, equity, state }) {
+    const signals = [];
+    const ttlMinutes = timeframe === '15min' ? 15 : timeframe === '4hour' ? 240 : 60;
+
+    let basket12 = 0;
+    let basket24 = 0;
+    for (const c of PRODUCT_CODES) {
+      const f = featuresByProduct[c];
+      const i = idxByProduct[c];
+      const r12 = ((f.closes[i] - f.closes[Math.max(0, i - 12)]) / f.closes[Math.max(0, i - 12)]) * 100;
+      basket12 += r12;
+      basket24 += f.roc24[i] || 0;
+    }
+    basket12 /= PRODUCT_CODES.length;
+    basket24 /= PRODUCT_CODES.length;
+
+    for (const code of Object.keys(positions)) {
+      const f = featuresByProduct[code];
+      const i = idxByProduct[code];
+      const pos = positions[code];
+      const r12 = ((f.closes[i] - f.closes[Math.max(0, i - 12)]) / f.closes[Math.max(0, i - 12)]) * 100;
+      if (f.closes[i] >= pos.avgEntryPrice * 1.020 && r12 >= basket12 + 0.3) {
+        signals.push({
+          productCode: code,
+          side: 'SELL',
+          orderType: 'LIMIT',
+          limitPrice: f.closes[i] * 0.999,
+          reason: '4銘柄サヤ収束・指値利確'
+        });
+      }
+    }
+
+    const activeCount = Object.keys(positions).length;
+    if (activeCount >= 2 || cash < equity * 0.18) return signals;
+    if (basket24 < -1.5 || basket12 < -1.2) return signals;
+
+    const laggards = [];
+    for (const code of ['ETH_JPY', 'XRP_JPY', 'XLM_JPY', 'BTC_JPY']) {
+      if (positions[code]) continue;
+      if ((state.cooldownUntil[code] || 0) > timestamp) continue;
+      const f = featuresByProduct[code];
+      const i = idxByProduct[code];
+      if (i < 210) continue;
+
+      const r12 = ((f.closes[i] - f.closes[i - 12]) / f.closes[i - 12]) * 100;
+      const gap = r12 - basket12;
+      const aboveMacro = f.closes[i] > f.ema200[i] * 0.97;
+
+      if (aboveMacro && gap <= -2.2 && f.rsi14[i] <= 45) {
+        const lim = f.closes[i] * 0.996;
+        laggards.push({ code, gap, lim, atr: f.atr14[i] });
+      }
+    }
+
+    laggards.sort((a, b) => a.gap - b.gap);
+    let availCash = cash;
+    let slots = 2 - activeCount;
+
+    for (const c of laggards) {
+      if (slots <= 0) break;
+      const alloc = Math.min(equity * 0.42, availCash * 0.95);
+      if (alloc < 6000) continue;
+
+      signals.push({
+        productCode: c.code,
+        side: 'BUY',
+        orderType: 'LIMIT',
+        limitPrice: c.lim,
+        expireMinutes: ttlMinutes,
+        budgetJpy: alloc,
+        atr: c.atr,
+        stopLossPrice: c.lim * 0.955,
+        takeProfitPrice: c.lim * (1 + Math.max(0.032, (Math.abs(c.gap) * 1.1) / 100)),
+        breakevenTriggerPrice: c.lim * 1.022,
+        trailingAtrMult: 3.0,
+        maxHoldBars: 36,
+        reason: `[4銘柄サヤ取り指値] 市場平均比${c.gap.toFixed(1)}%出遅れ歪み捕獲`
+      });
+      availCash -= alloc;
+      slots--;
+    }
+
+    return signals;
+  }
+};
+
 export const STRATEGIES = [
   notebookLmQuirkChampionStrategy,
+  flashWickLimitNetStrategy,
   marketQuirkEnsembleStrategy,
   adaptiveEnsembleStrategy,
   deepCrashSwingStrategy,
+  crossSectionalArbLimitStrategy,
   donchianTrendStrategy,
   capitulationReversionStrategy,
   altRotationRsStrategy,

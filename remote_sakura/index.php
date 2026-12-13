@@ -127,7 +127,7 @@ if ($isAuthed && isset($_GET['api']) && $_GET['api'] === 'snapshot') {
     </div>
 
     <div class="card">
-      <h3 style="font-size:14px;margin-bottom:10px;">全8戦略 リアルタイム運用ランキング（さくらリモートSQLite同期済み）</h3>
+      <h3 style="font-size:14px;margin-bottom:10px;">全戦略 リアルタイム運用ランキング（さくらリモートSQLite同期済み）</h3>
       <div class="tbl-wrap">
         <table>
           <thead><tr><th>順位 / 戦略</th><th>総資産</th><th>純損益</th><th>勝率</th><th>手数料計</th><th>DD</th></tr></thead>
