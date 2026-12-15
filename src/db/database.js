@@ -4,20 +4,26 @@ import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_SYSTEM_CONFIG } from '../config/markets.js';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'trading.db');
+const DEFAULT_DB_PATH = path.join(DATA_DIR, 'trading.db');
 
 let dbInstance = null;
+let currentDbPath = null;
 
 export function getDb() {
-  if (dbInstance) return dbInstance;
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  const targetPath = process.env.TRADING_DB_PATH
+    ? path.resolve(process.env.TRADING_DB_PATH)
+    : DEFAULT_DB_PATH;
+  if (dbInstance && currentDbPath === targetPath) return dbInstance;
+  const targetDir = path.dirname(targetPath);
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
   }
-  const db = new DatabaseSync(DB_PATH);
+  const db = new DatabaseSync(targetPath);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
   initSchema(db);
   dbInstance = db;
+  currentDbPath = targetPath;
   return db;
 }
 
@@ -121,6 +127,8 @@ function initSchema(db) {
       net_return_pct REAL DEFAULT 0,
       hold_minutes REAL DEFAULT 0,
       reason TEXT NOT NULL,
+      position_backup_json TEXT DEFAULT NULL,
+      audited INTEGER NOT NULL DEFAULT 0,
       executed_at INTEGER NOT NULL
     );
 
@@ -180,6 +188,15 @@ function initSchema(db) {
   ]) {
     try {
       db.exec(`ALTER TABLE positions ADD COLUMN ${colDef};`);
+    } catch {}
+  }
+
+  for (const colDef of [
+    'position_backup_json TEXT DEFAULT NULL',
+    'audited INTEGER NOT NULL DEFAULT 0'
+  ]) {
+    try {
+      db.exec(`ALTER TABLE trades ADD COLUMN ${colDef};`);
     } catch {}
   }
 

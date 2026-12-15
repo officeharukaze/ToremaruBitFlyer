@@ -215,6 +215,13 @@ try {
         }
     }
 
+    if (isset($payload['selfHealStats']['rolledBackTradeIds']) && is_array($payload['selfHealStats']['rolledBackTradeIds'])) {
+        $stmtDel = $pdo->prepare("DELETE FROM trades WHERE id = ?");
+        foreach ($payload['selfHealStats']['rolledBackTradeIds'] as $delId) {
+            $stmtDel->execute([intval($delId)]);
+        }
+    }
+
     if (isset($payload['recentTrades']) && is_array($payload['recentTrades'])) {
         $stmtTr = $pdo->prepare("
             INSERT OR REPLACE INTO trades (

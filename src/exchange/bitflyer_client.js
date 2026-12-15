@@ -172,6 +172,8 @@ export class LiveMarketFeed extends EventEmitter {
     this.pollTimer = null;
     this.reconnectTimer = null;
     this.lastWsMessageAt = 0;
+    this.lastAnomalyLogAt = {};
+    this.anomalyStats = { rejectedBoards: 0, rejectedTickers: 0 };
 
     this.state = {};
     for (const code of PRODUCT_CODES) {
@@ -199,11 +201,18 @@ export class LiveMarketFeed extends EventEmitter {
     await this.refreshAllViaRest();
     this.connectWebSocket();
 
-    // Periodic REST board & ticker sync every 15s for rock-solid orderbook accuracy
+    // Periodic REST board & ticker sync every 15s + WebSocket silent-stall watchdog
     this.pollTimer = setInterval(() => {
       this.refreshAllViaRest().catch((err) => {
         logSystemEvent('WARN', 'MARKET_FEED', `REST定期同期エラー: ${err.message}`);
       });
+      if (!this.stopped && this.lastWsMessageAt > 0 && Date.now() - this.lastWsMessageAt > 45000) {
+        logSystemEvent('WARN', 'MARKET_FEED', 'WebSocket無通信45秒検知 ➔ 自動再接続を実行します');
+        this.lastWsMessageAt = Date.now();
+        try {
+          if (this.ws) this.ws.close();
+        } catch {}
+      }
     }, 15000);
   }
 
@@ -218,28 +227,28 @@ export class LiveMarketFeed extends EventEmitter {
     }
   }
 
-  async refreshAllViaRest() {
-    await Promise.all(
-      PRODUCT_CODES.map(async (code) => {
-        try {
-          const [ticker, board, execs] = await Promise.all([
-            this.rest.getTicker(code),
-            this.rest.getBoard(code),
-            this.rest.getExecutions(code, 80)
-          ]);
-          this.applyTicker(code, ticker);
-          this.applyBoard(code, board);
-          if (Array.isArray(execs) && this.state[code].recentTrades.length === 0) {
-            for (const ex of execs.reverse()) {
-              this.recordExecution(code, ex, false);
-            }
-            this.recalcOrderFlow(code);
-          }
-        } catch (err) {
-          // Keep previous state on transient network hiccup
+  async refreshProductViaRest(code) {
+    try {
+      const [ticker, board, execs] = await Promise.all([
+        this.rest.getTicker(code),
+        this.rest.getBoard(code),
+        this.rest.getExecutions(code, 80)
+      ]);
+      this.applyTicker(code, ticker);
+      this.applyBoard(code, board);
+      if (Array.isArray(execs) && this.state[code].recentTrades.length === 0) {
+        for (const ex of execs.reverse()) {
+          this.recordExecution(code, ex, false);
         }
-      })
-    );
+        this.recalcOrderFlow(code);
+      }
+    } catch {
+      // Keep previous state on transient network hiccup
+    }
+  }
+
+  async refreshAllViaRest() {
+    await Promise.all(PRODUCT_CODES.map((code) => this.refreshProductViaRest(code)));
     this.emit('snapshot', this.getAllSnapshots());
   }
 
@@ -323,13 +332,61 @@ export class LiveMarketFeed extends EventEmitter {
     }
   }
 
+  recordFeedAnomaly(code, kind, message, detail = null) {
+    if (kind === 'BOARD') this.anomalyStats.rejectedBoards++;
+    else this.anomalyStats.rejectedTickers++;
+
+    const key = `${code}_${kind}`;
+    const now = Date.now();
+    if (!this.lastAnomalyLogAt[key] || now - this.lastAnomalyLogAt[key] > 60000) {
+      this.lastAnomalyLogAt[key] = now;
+      logSystemEvent('WARN', 'MARKET_FEED_GUARD', `[${code}] ${message}`, detail);
+    }
+  }
+
+  isQuoteHealthy(code) {
+    const s = this.state[code];
+    if (!s || !(s.ltp > 0)) return false;
+    if (!(s.bestBid > 0) || !(s.bestAsk > 0)) return false;
+    if (s.bestBid > s.bestAsk) return false;
+    if (s.spreadPct > 3.5) return false;
+    const bidDev = Math.abs(s.bestBid - s.ltp) / s.ltp;
+    const askDev = Math.abs(s.bestAsk - s.ltp) / s.ltp;
+    return bidDev <= 0.04 && askDev <= 0.04;
+  }
+
   applyTicker(code, t) {
     const s = this.state[code];
     if (!t) return;
-    if (t.ltp > 0) s.ltp = Number(t.ltp);
-    if (t.best_bid > 0) s.bestBid = Number(t.best_bid);
-    if (t.best_ask > 0) s.bestAsk = Number(t.best_ask);
-    if (s.bestBid > 0 && s.bestAsk > 0) {
+    const nextLtp = Number(t.ltp) > 0 ? Number(t.ltp) : s.ltp;
+    if (nextLtp > 0) s.ltp = nextLtp;
+
+    const nextBid = Number(t.best_bid) > 0 ? Number(t.best_bid) : 0;
+    const nextAsk = Number(t.best_ask) > 0 ? Number(t.best_ask) : 0;
+
+    if (nextBid > 0 && nextAsk > 0 && nextBid > nextAsk) {
+      this.recordFeedAnomaly(code, 'TICKER', `逆転Ticker気配を破棄しました (Bid ¥${nextBid} > Ask ¥${nextAsk})`);
+      return;
+    }
+
+    if (s.ltp > 0 && (nextBid > 0 || nextAsk > 0)) {
+      const bidDev = nextBid > 0 ? Math.abs(nextBid - s.ltp) / s.ltp : 0;
+      const askDev = nextAsk > 0 ? Math.abs(nextAsk - s.ltp) / s.ltp : 0;
+      const spreadRatio = nextBid > 0 && nextAsk > 0 ? (nextAsk - nextBid) / s.ltp : Math.max(bidDev, askDev);
+      if ((bidDev > 0.08 || askDev > 0.08) && spreadRatio > 0.04) {
+        this.recordFeedAnomaly(
+          code,
+          'TICKER',
+          `LTP(¥${s.ltp})から異常乖離したTicker気配を破棄しました (Bid ¥${nextBid} / Ask ¥${nextAsk})`,
+          { ltp: s.ltp, nextBid, nextAsk }
+        );
+        return;
+      }
+    }
+
+    if (nextBid > 0) s.bestBid = nextBid;
+    if (nextAsk > 0) s.bestAsk = nextAsk;
+    if (s.bestBid > 0 && s.bestAsk > 0 && s.bestBid <= s.bestAsk) {
       s.midPrice = (s.bestBid + s.bestAsk) / 2;
       s.spreadPct = ((s.bestAsk - s.bestBid) / s.midPrice) * 100;
     } else if (s.ltp > 0) {
@@ -344,24 +401,64 @@ export class LiveMarketFeed extends EventEmitter {
   applyBoard(code, board) {
     const s = this.state[code];
     if (!board) return;
-    const bids = Array.isArray(board.bids)
-      ? board.bids.slice(0, 25).map((b) => ({ price: Number(b.price), size: Number(b.size) }))
-      : [];
-    const asks = Array.isArray(board.asks)
-      ? board.asks.slice(0, 25).map((a) => ({ price: Number(a.price), size: Number(a.size) }))
+
+    // IMPORTANT: Filter valid positive levels and SORT ALL levels BEFORE slicing top 25!
+    const allBids = Array.isArray(board.bids)
+      ? board.bids
+          .map((b) => ({ price: Number(b.price), size: Number(b.size) }))
+          .filter((b) => b.price > 0 && b.size > 0)
+          .sort((a, b) => b.price - a.price)
       : [];
 
+    const allAsks = Array.isArray(board.asks)
+      ? board.asks
+          .map((a) => ({ price: Number(a.price), size: Number(a.size) }))
+          .filter((a) => a.price > 0 && a.size > 0)
+          .sort((a, b) => a.price - b.price)
+      : [];
+
+    const bids = allBids.slice(0, 25);
+    const asks = allAsks.slice(0, 25);
+    const topBid = bids.length > 0 ? bids[0].price : s.bestBid;
+    const topAsk = asks.length > 0 ? asks[0].price : s.bestAsk;
+
+    if (topBid > 0 && topAsk > 0 && topBid >= topAsk) {
+      this.recordFeedAnomaly(
+        code,
+        'BOARD',
+        `逆転板スナップショットを破棄しました (Bid ¥${topBid} >= Ask ¥${topAsk})`,
+        { topBid, topAsk }
+      );
+      return;
+    }
+
+    const refPrice = s.ltp > 0 ? s.ltp : (Number(board.mid_price) > 0 ? Number(board.mid_price) : 0);
+    if (refPrice > 0) {
+      const bidDev = bids.length > 0 ? Math.abs(bids[0].price - refPrice) / refPrice : 0;
+      const askDev = asks.length > 0 ? Math.abs(asks[0].price - refPrice) / refPrice : 0;
+      const spreadRatio =
+        topBid > 0 && topAsk > 0 ? (topAsk - topBid) / refPrice : Math.max(bidDev, askDev);
+
+      if ((bidDev > 0.08 || askDev > 0.08) && spreadRatio > 0.04) {
+        this.recordFeedAnomaly(
+          code,
+          'BOARD',
+          `LTP(¥${refPrice})から異常乖離した板データをリアルタイム遮断しました (Bid ¥${topBid} / Ask ¥${topAsk})`,
+          { refPrice, topBid, topAsk, bidDev, askDev }
+        );
+        return;
+      }
+    }
+
     if (bids.length > 0) {
-      bids.sort((a, b) => b.price - a.price);
       s.bids = bids;
       s.bestBid = bids[0].price;
     }
     if (asks.length > 0) {
-      asks.sort((a, b) => a.price - b.price);
       s.asks = asks;
       s.bestAsk = asks[0].price;
     }
-    if (s.bestBid > 0 && s.bestAsk > 0) {
+    if (s.bestBid > 0 && s.bestAsk > 0 && s.bestBid < s.bestAsk) {
       s.midPrice = (s.bestBid + s.bestAsk) / 2;
       s.spreadPct = ((s.bestAsk - s.bestBid) / s.midPrice) * 100;
 
@@ -431,11 +528,16 @@ export class LiveMarketFeed extends EventEmitter {
    */
   estimateMarketFillPrice(code, side, requestedSize) {
     const s = this.state[code];
-    const book = side === 'BUY' ? s.asks : s.bids;
+    const rawBook = side === 'BUY' ? s.asks : s.bids;
+    const book = Array.isArray(rawBook) && s.ltp > 0
+      ? rawBook.filter((lvl) => lvl.price > 0 && lvl.size > 0 && Math.abs(lvl.price - s.ltp) / s.ltp <= 0.08)
+      : (rawBook || []);
+
     if (!book || book.length === 0) {
+      const quoteOk = this.isQuoteHealthy(code);
       const fallback = side === 'BUY'
-        ? (s.bestAsk || s.ltp * (1 + MARKETS[code].defaultSpreadPct / 200))
-        : (s.bestBid || s.ltp * (1 - MARKETS[code].defaultSpreadPct / 200));
+        ? ((quoteOk && s.bestAsk) || s.ltp * (1 + MARKETS[code].defaultSpreadPct / 200))
+        : ((quoteOk && s.bestBid) || s.ltp * (1 - MARKETS[code].defaultSpreadPct / 200));
       return fallback;
     }
     let remaining = requestedSize;

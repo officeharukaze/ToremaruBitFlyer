@@ -17,6 +17,8 @@ export class TradingEngine {
     this.rest = restClient;
     this.feed = marketFeed;
     this.running = false;
+    this.fastTickRunning = false;
+    this.evalTickRunning = false;
     this.fastTimer = null;
     this.signalTimer = null;
     this.candleSyncTimer = null;
@@ -24,6 +26,8 @@ export class TradingEngine {
 
     this.strategyRuntimeStates = {};
     this.lastEvaluatedBarTs = {}; // `${strategyId}_${timeframe}` -> barTimestamp
+    this.stopConfirmCounts = {};  // posId -> consecutive suspicious stop ticks
+    this.selfHealStats = { healedTrades: 0, blockedAnomalousTriggers: 0, rolledBackTradeIds: [] };
     this.latestRegimeReport = { globalRegime: 'NEUTRAL', coinRegimes: {}, coinDiagnostics: {} };
     this.startedAt = Date.now();
 
@@ -46,8 +50,27 @@ export class TradingEngine {
     }
 
     this.computeLiveDiagnostics();
+    this.reconcileReservedCash(cfg);
     this.recordEquitySnapshots();
     logSystemEvent('INFO', 'ENGINE', `自動売買エンジン初期化完了 (モード: ${cfg.mode}, 判定足: ${cfg.candleTimeframe})`);
+  }
+
+  reconcileReservedCash(cfg = getSystemConfig()) {
+    const db = getDb();
+    const accounts = db.prepare(`SELECT strategy_id, reserved_cash_jpy FROM strategy_accounts`).all();
+    const sumStmt = db.prepare(`
+      SELECT COALESCE(SUM(size * price * ?), 0) AS expected_reserved
+      FROM open_orders
+      WHERE strategy_id = ? AND status = 'OPEN' AND side = 'BUY'
+    `);
+    const updStmt = db.prepare(`UPDATE strategy_accounts SET reserved_cash_jpy = ? WHERE strategy_id = ?`);
+    for (const acc of accounts) {
+      const row = sumStmt.get(1 + cfg.feeRate, acc.strategy_id);
+      const expected = Number(row?.expected_reserved || 0);
+      if (Math.abs(acc.reserved_cash_jpy - expected) > 1) {
+        updStmt.run(expected, acc.strategy_id);
+      }
+    }
   }
 
   ensureStrategyAccounts() {
@@ -134,14 +157,28 @@ export class TradingEngine {
 
   /**
    * Fast 5-second tick:
-   * 1. Fill/expire open LIMIT orders against live bitFlyer orderbook
-   * 2. Enforce real-time intra-bar Stop-Loss, Take-Profit, and ATR Trailing Stop
+   * 0. Real-time Self-Healing Auditor: detect & auto-rollback any anomalous paper execution
+   * 1. Fill/expire open LIMIT orders against verified healthy bitFlyer orderbook
+   * 2. Enforce real-time intra-bar Stop-Loss (with LTP cross-check & REST verification), Take-Profit, and ATR Trailing Stop
    * 3. Enforce Daily Loss & Max Drawdown Circuit Breakers
    */
   async fastTick() {
+    if (this.fastTickRunning) return;
+    this.fastTickRunning = true;
+    try {
+      await this._runFastTickBody();
+    } finally {
+      this.fastTickRunning = false;
+    }
+  }
+
+  async _runFastTickBody() {
     const db = getDb();
     const cfg = getSystemConfig();
     const now = Date.now();
+
+    // 0. Real-time Self-Healing Paper Execution Auditor
+    this.auditAndHealPaperAnomalies(cfg);
 
     // 1. Process open orders
     const openOrders = db.prepare(`SELECT * FROM open_orders WHERE status = 'OPEN'`).all();
@@ -153,24 +190,24 @@ export class TradingEngine {
 
       const snap = this.feed.getSnapshot(ord.product_code);
       if (!snap || !(snap.ltp > 0)) continue;
+      const quoteHealthy = this.feed.isQuoteHealthy ? this.feed.isQuoteHealthy(ord.product_code) : true;
 
       if (ord.mode === 'PAPER') {
         if (ord.side === 'BUY' && ord.order_type === 'LIMIT') {
-          // Fill when bitFlyer bestAsk <= limit price OR recent live execution traded <= limit price
+          // Fill when verified healthy bestAsk <= limit price OR verified live execution traded <= limit price
           const recentLowTrade = snap.recentTrades
-            .filter((t) => t.ts >= ord.created_at)
+            .filter((t) => t.ts >= ord.created_at && Math.abs(t.price - snap.ltp) / snap.ltp <= 0.08)
             .some((t) => t.price <= ord.price);
-          if ((snap.bestAsk > 0 && snap.bestAsk <= ord.price) || recentLowTrade) {
-            const fillPrice = snap.bestAsk > 0 ? Math.min(ord.price, snap.bestAsk) : ord.price;
-            this.completePaperBuyFill(ord, fillPrice, cfg);
+          if ((quoteHealthy && snap.bestAsk > 0 && snap.bestAsk <= ord.price) || recentLowTrade) {
+            // Resting passive Maker limit order fills at its limit price ord.price
+            this.completePaperBuyFill(ord, ord.price, cfg);
           }
         } else if (ord.side === 'SELL' && ord.order_type === 'LIMIT') {
           const recentHighTrade = snap.recentTrades
-            .filter((t) => t.ts >= ord.created_at)
+            .filter((t) => t.ts >= ord.created_at && Math.abs(t.price - snap.ltp) / snap.ltp <= 0.08)
             .some((t) => t.price >= ord.price);
-          if ((snap.bestBid > 0 && snap.bestBid >= ord.price) || recentHighTrade) {
-            const fillPrice = snap.bestBid > 0 ? Math.max(ord.price, snap.bestBid) : ord.price;
-            this.completePaperSellFill(ord, fillPrice, cfg);
+          if ((quoteHealthy && snap.bestBid > 0 && snap.bestBid >= ord.price) || recentHighTrade) {
+            this.completePaperSellFill(ord, ord.price, cfg);
           }
         }
       } else if (ord.mode === 'LIVE' && ord.exchange_acceptance_id) {
@@ -195,12 +232,21 @@ export class TradingEngine {
     // 2. Real-time Stop-Loss / Take-Profit / Trailing Stop across all open positions
     const allPositions = db.prepare(`SELECT * FROM positions`).all();
     for (const pos of allPositions) {
-      const snap = this.feed.getSnapshot(pos.product_code);
+      let snap = this.feed.getSnapshot(pos.product_code);
       if (!snap || !(snap.ltp > 0)) continue;
-      const checkBid = snap.bestBid > 0 ? snap.bestBid : snap.ltp;
 
-      // Update highest price & ratchet trailing stop upward
-      if (snap.ltp > pos.highest_price) {
+      let quoteHealthy = this.feed.isQuoteHealthy ? this.feed.isQuoteHealthy(pos.product_code) : true;
+      if (!quoteHealthy && this.feed.refreshProductViaRest) {
+        this.selfHealStats.blockedAnomalousTriggers++;
+        await this.feed.refreshProductViaRest(pos.product_code);
+        snap = this.feed.getSnapshot(pos.product_code);
+        quoteHealthy = this.feed.isQuoteHealthy(pos.product_code);
+      }
+
+      const checkBid = quoteHealthy && snap.bestBid > 0 ? snap.bestBid : snap.ltp;
+
+      // Update highest price & ratchet trailing stop upward (only on verified LTP within 4% of Bid)
+      if (quoteHealthy && snap.ltp > pos.highest_price) {
         const diag = this.latestRegimeReport.coinDiagnostics?.[pos.product_code];
         const atrVal = diag?.atr14 || pos.avg_entry_price * 0.02;
         let newStop = pos.stop_loss;
@@ -217,20 +263,50 @@ export class TradingEngine {
       }
 
       if (pos.stop_loss > 0 && checkBid <= pos.stop_loss) {
-        await this.executeSellPosition(pos.strategy_id, pos.product_code, 'リアルタイム損切り / トレーリング決済', cfg);
+        // Cross-check Bid against actual executed LTP so a single spoofed/corrupted board flicker never triggers a stop-out
+        const ltpConfirmsStop = snap.ltp <= pos.stop_loss * 1.006;
+        if (quoteHealthy && ltpConfirmsStop) {
+          delete this.stopConfirmCounts[pos.id];
+          await this.executeSellPosition(pos.strategy_id, pos.product_code, 'リアルタイム損切り / トレーリング決済', cfg);
+          continue;
+        }
+
+        // Suspicious Bid-vs-LTP divergence -> re-verify via REST & require 2 consecutive ticks
+        this.stopConfirmCounts[pos.id] = (this.stopConfirmCounts[pos.id] || 0) + 1;
+        this.selfHealStats.blockedAnomalousTriggers++;
+        if (this.feed.refreshProductViaRest) {
+          await this.feed.refreshProductViaRest(pos.product_code);
+          snap = this.feed.getSnapshot(pos.product_code);
+        }
+        const recheckedBid = snap.bestBid > 0 ? snap.bestBid : snap.ltp;
+        if (this.stopConfirmCounts[pos.id] >= 2 && recheckedBid <= pos.stop_loss && snap.ltp <= pos.stop_loss * 1.008) {
+          delete this.stopConfirmCounts[pos.id];
+          await this.executeSellPosition(pos.strategy_id, pos.product_code, 'リアルタイム損切り / トレーリング決済', cfg);
+          continue;
+        }
         continue;
+      } else {
+        delete this.stopConfirmCounts[pos.id];
       }
-      if (pos.take_profit > 0 && checkBid >= pos.take_profit) {
+
+      if (quoteHealthy && pos.take_profit > 0 && checkBid >= pos.take_profit && snap.ltp >= pos.take_profit * 0.994) {
         await this.executeSellPosition(pos.strategy_id, pos.product_code, 'リアルタイム利確ターゲット到達', cfg);
         continue;
       }
 
       // NotebookLM Partial Take-Profit + Automatic Breakeven Stop Ratchet
-      if (!pos.partial_done && pos.partial_tp_price > 0 && pos.partial_tp_ratio > 0 && checkBid >= pos.partial_tp_price) {
+      if (
+        quoteHealthy &&
+        !pos.partial_done &&
+        pos.partial_tp_price > 0 &&
+        pos.partial_tp_ratio > 0 &&
+        checkBid >= pos.partial_tp_price &&
+        snap.ltp >= pos.partial_tp_price * 0.994
+      ) {
         await this.executePartialSellPosition(pos, cfg);
         continue;
       }
-      if (pos.breakeven_trigger_price > 0 && checkBid >= pos.breakeven_trigger_price) {
+      if (quoteHealthy && pos.breakeven_trigger_price > 0 && checkBid >= pos.breakeven_trigger_price && snap.ltp >= pos.breakeven_trigger_price * 0.994) {
         const beStop = roundPrice(pos.product_code, pos.avg_entry_price * (1 + cfg.feeRate * 2.5));
         if (beStop > pos.stop_loss) {
           db.prepare(`UPDATE positions SET stop_loss = ?, updated_at = ? WHERE id = ?`).run(beStop, now, pos.id);
@@ -242,6 +318,204 @@ export class TradingEngine {
 
     // 3. Risk Guard: Daily Reset & Drawdown Circuit Breakers
     this.checkRiskBreakers(cfg);
+  }
+
+  /**
+   * Real-time Self-Healing Paper Auditor:
+   * Inspects unaudited PAPER SELL executions against verified market price range (historical candles + healthy live LTP).
+   * If a phantom/corrupted quote ever caused an off-market execution (>4.5% outside actual market range),
+   * automatically rolls back the erroneous trade, restores the open position & account balance, and clears any false circuit-breaker halt!
+   */
+  auditAndHealPaperAnomalies(cfg) {
+    const db = getDb();
+    const now = Date.now();
+    const pendingSells = db.prepare(`
+      SELECT * FROM trades
+      WHERE mode = 'PAPER' AND side = 'SELL' AND order_type = 'MARKET' AND audited = 0
+      ORDER BY id ASC
+      LIMIT 30
+    `).all();
+
+    if (pendingSells.length === 0) return;
+
+    for (const trade of pendingSells) {
+      const code = trade.product_code;
+      const snap = this.feed.getSnapshot(code);
+      const quoteHealthy = this.feed.isQuoteHealthy ? this.feed.isQuoteHealthy(code) : Boolean(snap?.ltp > 0);
+
+      // Gather verified market [low, high] around trade.executed_at from 1h candles + live healthy feed
+      const candleRange = db.prepare(`
+        SELECT MIN(low) AS min_low, MAX(high) AS max_high, COUNT(*) AS cnt
+        FROM candles
+        WHERE product_code = ? AND timeframe = '1hour'
+          AND timestamp BETWEEN ? AND ?
+      `).get(code, trade.executed_at - 7200000, trade.executed_at + 3600000);
+
+      let refLow = candleRange?.cnt > 0 ? Number(candleRange.min_low) : 0;
+      let refHigh = candleRange?.cnt > 0 ? Number(candleRange.max_high) : 0;
+
+      const isRecent = Math.abs(now - trade.executed_at) <= 15 * 60 * 1000;
+      if (isRecent && quoteHealthy && snap.ltp > 0) {
+        refLow = refLow > 0 ? Math.min(refLow, snap.ltp) : snap.ltp;
+        refHigh = refHigh > 0 ? Math.max(refHigh, snap.ltp) : snap.ltp;
+        for (const rt of snap.recentTrades || []) {
+          if (rt.price > 0 && Math.abs(rt.price - snap.ltp) / snap.ltp <= 0.08) {
+            refLow = Math.min(refLow, rt.price);
+            refHigh = Math.max(refHigh, rt.price);
+          }
+        }
+      }
+
+      if (!(refLow > 0 && refHigh >= refLow)) {
+        continue; // Wait until reference market data is available
+      }
+
+      const lowerAllowed = refLow * 0.955;
+      const upperAllowed = refHigh * 1.045;
+
+      if (trade.price < lowerAllowed || trade.price > upperAllowed) {
+        this.rollbackAnomalousPaperSell(trade, { refLow, refHigh }, cfg);
+        continue;
+      }
+
+      // Mark trade as verified clean once at least 10s have elapsed with healthy market confirmation
+      if (now - trade.executed_at >= 10000 || (!isRecent && candleRange?.cnt > 0)) {
+        db.prepare(`UPDATE trades SET audited = 1 WHERE id = ?`).run(trade.id);
+      }
+    }
+  }
+
+  rollbackAnomalousPaperSell(trade, { refLow, refHigh }, cfg) {
+    const db = getDb();
+    const now = Date.now();
+    let backupPos = null;
+    if (trade.position_backup_json) {
+      try {
+        backupPos = JSON.parse(trade.position_backup_json);
+      } catch {}
+    }
+
+    if (!backupPos) {
+      const lastBuy = db.prepare(`
+        SELECT * FROM trades
+        WHERE strategy_id = ? AND product_code = ? AND side = 'BUY' AND id < ?
+        ORDER BY id DESC LIMIT 1
+      `).get(trade.strategy_id, trade.product_code, trade.id);
+      const entryPx = lastBuy ? lastBuy.price : refLow;
+      const invested = lastBuy ? lastBuy.notional_jpy : trade.size * entryPx;
+      const entryFee = lastBuy ? lastBuy.fee_jpy : invested * cfg.feeRate;
+      backupPos = {
+        strategy_id: trade.strategy_id,
+        product_code: trade.product_code,
+        size: trade.size,
+        avg_entry_price: entryPx,
+        invested_jpy: invested,
+        entry_fee_jpy: entryFee,
+        highest_price: Math.max(entryPx, refHigh),
+        stop_loss: roundPrice(trade.product_code, entryPx * 0.975),
+        take_profit: 0,
+        trailing_atr_mult: 2.7,
+        partial_tp_price: 0,
+        partial_tp_ratio: 0,
+        partial_done: 0,
+        breakeven_trigger_price: 0,
+        entry_reason: lastBuy?.reason || '[自己修復復元ポジション]',
+        opened_at: lastBuy?.executed_at || (trade.executed_at - Math.round((trade.hold_minutes || 1) * 60000))
+      };
+    }
+
+    const existingPos = db.prepare(
+      `SELECT id FROM positions WHERE strategy_id = ? AND product_code = ?`
+    ).get(trade.strategy_id, trade.product_code);
+
+    const cashProceedsAdded = trade.notional_jpy - trade.fee_jpy;
+    const wasWin = trade.net_pnl_jpy > 0 ? 1 : 0;
+
+    db.exec('BEGIN');
+    try {
+      // 1. Reverse cash, fees, realized PnL, trade count, and false circuit-breaker halt on account
+      db.prepare(`
+        UPDATE strategy_accounts
+        SET cash_jpy = cash_jpy - ?,
+            total_trades = MAX(0, total_trades - 1),
+            winning_trades = MAX(0, winning_trades - ?),
+            total_fees_jpy = MAX(0, total_fees_jpy - ?),
+            realized_pnl_jpy = realized_pnl_jpy - ?,
+            halted_reason = NULL,
+            updated_at = ?
+        WHERE strategy_id = ?
+      `).run(
+        cashProceedsAdded,
+        wasWin,
+        trade.fee_jpy,
+        trade.net_pnl_jpy,
+        now,
+        trade.strategy_id
+      );
+
+      // 2. Restore open position if slot is free (otherwise refund entry principal cleanly)
+      if (!existingPos) {
+        db.prepare(`
+          INSERT INTO positions (
+            strategy_id, product_code, size, avg_entry_price, invested_jpy,
+            entry_fee_jpy, highest_price, stop_loss, take_profit,
+            trailing_atr_mult, partial_tp_price, partial_tp_ratio, partial_done, breakeven_trigger_price,
+            entry_reason, opened_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          trade.strategy_id,
+          trade.product_code,
+          backupPos.size,
+          backupPos.avg_entry_price,
+          backupPos.invested_jpy,
+          backupPos.entry_fee_jpy,
+          backupPos.highest_price,
+          backupPos.stop_loss,
+          backupPos.take_profit || 0,
+          backupPos.trailing_atr_mult ?? 2.5,
+          backupPos.partial_tp_price || 0,
+          backupPos.partial_tp_ratio || 0,
+          backupPos.partial_done || 0,
+          backupPos.breakeven_trigger_price || 0,
+          backupPos.entry_reason,
+          backupPos.opened_at,
+          now
+        );
+      } else {
+        // Position slot already re-entered -> refund original entry outlay + fee so zero capital is lost
+        db.prepare(`
+          UPDATE strategy_accounts
+          SET cash_jpy = cash_jpy + ?,
+              total_fees_jpy = MAX(0, total_fees_jpy - ?)
+          WHERE strategy_id = ?
+        `).run(backupPos.invested_jpy + backupPos.entry_fee_jpy, backupPos.entry_fee_jpy, trade.strategy_id);
+      }
+
+      // 3. Remove phantom trade from ledger
+      db.prepare(`DELETE FROM trades WHERE id = ?`).run(trade.id);
+      db.exec('COMMIT');
+
+      // 4. Clear any post-loss cooldown triggered by the phantom loss
+      const st = this.strategyRuntimeStates[trade.strategy_id];
+      if (st?.cooldownUntil) {
+        delete st.cooldownUntil[trade.product_code];
+      }
+      this.selfHealStats.healedTrades++;
+      this.selfHealStats.rolledBackTradeIds.push(trade.id);
+      if (this.selfHealStats.rolledBackTradeIds.length > 50) {
+        this.selfHealStats.rolledBackTradeIds.shift();
+      }
+
+      logSystemEvent(
+        'WARN',
+        'SELF_HEAL',
+        `[自己修復ロールバック発動] ${trade.strategy_id} の異常値決済 (${trade.product_code} @ ¥${trade.price}, 市場実勢 ¥${refLow}〜¥${refHigh}) を自動検知し、決済取消・ポジション＆口座残高・停止ブレーカーをリアルタイム復元しました`,
+        { tradeId: trade.id, strategyId: trade.strategy_id, productCode: trade.product_code, badPrice: trade.price, refLow, refHigh }
+      );
+    } catch (err) {
+      db.exec('ROLLBACK');
+      logSystemEvent('ERROR', 'SELF_HEAL', `自己修復ロールバック失敗: ${err.message}`);
+    }
   }
 
   checkRiskBreakers(cfg) {
@@ -288,6 +562,16 @@ export class TradingEngine {
    * Evaluate closed candle bars across strategies & refresh real-time diagnostics
    */
   async evaluateStrategiesTick() {
+    if (this.evalTickRunning) return;
+    this.evalTickRunning = true;
+    try {
+      await this._runEvaluateStrategiesBody();
+    } finally {
+      this.evalTickRunning = false;
+    }
+  }
+
+  async _runEvaluateStrategiesBody() {
     const cfg = getSystemConfig();
     const { featuresByProduct, closedIdxByProduct, closedBarTs } = this.computeLiveDiagnostics();
     if (!closedBarTs || !cfg.tradingEnabled) return;
@@ -360,7 +644,7 @@ export class TradingEngine {
         if (sig.side === 'SELL') {
           await this.executeSellPosition(acc.strategy_id, sig.productCode, sig.reason, cfg, effectiveMode);
         } else if (sig.side === 'BUY') {
-          if (acc.halted_reason) continue; // Respect risk circuit breaker
+          if (freshAcc.halted_reason) continue; // Respect risk circuit breaker
           await this.executeBuySignal(acc.strategy_id, sig, cfg, effectiveMode);
         }
       }
@@ -846,8 +1130,8 @@ export class TradingEngine {
         INSERT INTO trades (
           strategy_id, mode, product_code, side, order_type, price, size,
           notional_jpy, fee_jpy, gross_pnl_jpy, net_pnl_jpy, net_return_pct,
-          hold_minutes, reason, executed_at
-        ) VALUES (?, ?, ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          hold_minutes, reason, position_backup_json, audited, executed_at
+        ) VALUES (?, ?, ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         pos.strategy_id,
         mode,
@@ -862,6 +1146,8 @@ export class TradingEngine {
         netReturnPct,
         holdMinutes,
         reason,
+        JSON.stringify(pos),
+        mode === 'LIVE' ? 1 : 0,
         now
       );
 
@@ -983,8 +1269,9 @@ export class TradingEngine {
     }
 
     this.lastEvaluatedBarTs = {};
+    this.stopConfirmCounts = {};
     this.recordEquitySnapshots();
-    logSystemEvent('INFO', 'ACCOUNT_RESET', `ペーパートレード全5戦略の口座を初期資金 ¥${cap.toLocaleString()} (現在時刻スタート) に設定しました`);
+    logSystemEvent('INFO', 'ACCOUNT_RESET', `ペーパートレード全${STRATEGIES.length}戦略の口座を初期資金 ¥${cap.toLocaleString()} (現在時刻スタート) に設定しました`);
     return { ok: true, sessionMode: 'NOW', initialCapitalJpy: cap, startAt: now };
   }
 
@@ -1221,7 +1508,8 @@ export class TradingEngine {
 
     for (const p of positions) {
       const snap = this.feed.getSnapshot(p.product_code);
-      const bid = snap?.bestBid > 0 ? snap.bestBid : (snap?.ltp || p.avg_entry_price);
+      const quoteOk = this.feed.isQuoteHealthy ? this.feed.isQuoteHealthy(p.product_code) : Boolean(snap?.bestBid > 0);
+      const bid = quoteOk && snap?.bestBid > 0 ? snap.bestBid : (snap?.ltp || p.avg_entry_price);
       const grossLiquidation = p.size * bid;
       const estExitFee = grossLiquidation * cfg.feeRate;
       const netLiquidation = grossLiquidation - estExitFee;
@@ -1274,10 +1562,10 @@ export class TradingEngine {
       insertStmt.run(acc.strategy_id, now, eq.equityJpy, eq.cashJpy, eq.positionValueJpy, eq.drawdownPct);
     }
 
-    // Keep max 2,500 snapshots total (~500 per strategy)
+    // Keep max 10,000 snapshots total (~1,000 per strategy across 10 strategies)
     db.prepare(`
       DELETE FROM equity_snapshots WHERE id NOT IN (
-        SELECT id FROM equity_snapshots ORDER BY id DESC LIMIT 2500
+        SELECT id FROM equity_snapshots ORDER BY id DESC LIMIT 10000
       )
     `).run();
   }
@@ -1312,7 +1600,14 @@ export class TradingEngine {
     strategiesSummary.sort((a, b) => (b.isPrimary - a.isPrimary) || (b.equityJpy - a.equityJpy));
 
     const openOrders = db.prepare(`SELECT * FROM open_orders WHERE status = 'OPEN' ORDER BY created_at DESC`).all();
-    const recentTrades = db.prepare(`SELECT * FROM trades ORDER BY executed_at DESC LIMIT 80`).all();
+    const recentTrades = db.prepare(`
+      SELECT id, strategy_id, mode, product_code, side, order_type, price, size,
+             notional_jpy, fee_jpy, gross_pnl_jpy, net_pnl_jpy, net_return_pct,
+             hold_minutes, reason, audited, executed_at
+      FROM trades
+      ORDER BY executed_at DESC
+      LIMIT 80
+    `).all();
     const recentLogs = db.prepare(`SELECT * FROM system_logs ORDER BY id DESC LIMIT 60`).all();
 
     // Latest backtest run group from DB
@@ -1357,6 +1652,8 @@ export class TradingEngine {
       uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
       wsConnected: this.feed.connected,
       lastWsMessageAt: this.feed.lastWsMessageAt,
+      feedAnomalyStats: this.feed.anomalyStats || { rejectedBoards: 0, rejectedTickers: 0 },
+      selfHealStats: this.selfHealStats,
       apiCredentialsConfigured: creds.configured,
       config: cfg,
       regimeReport: this.latestRegimeReport,
