@@ -50,9 +50,119 @@ export class TradingEngine {
     }
 
     this.computeLiveDiagnostics();
+    const lastHeartbeatAt = this.getLastHeartbeat();
+    if (lastHeartbeatAt > 0 && Date.now() - lastHeartbeatAt >= 5 * 60 * 1000) {
+      this.reconcileOfflinePositionExits(lastHeartbeatAt, cfg);
+    }
     this.reconcileReservedCash(cfg);
+    this.recordHeartbeat();
     this.recordEquitySnapshots();
     logSystemEvent('INFO', 'ENGINE', `自動売買エンジン初期化完了 (モード: ${cfg.mode}, 判定足: ${cfg.candleTimeframe})`);
+  }
+
+  getLastHeartbeat() {
+    const db = getDb();
+    const row = db.prepare(`SELECT value FROM system_settings WHERE key = 'heartbeat'`).get();
+    const ts = row ? Number(row.value) : 0;
+    return Number.isFinite(ts) ? ts : 0;
+  }
+
+  recordHeartbeat(now = Date.now()) {
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO system_settings (key, value, updated_at)
+      VALUES ('heartbeat', ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(String(now), now);
+  }
+
+  /**
+   * Reconcile open PAPER positions against historical candles that occurred while the engine was offline/restarting
+   */
+  reconcileOfflinePositionExits(lastHeartbeatAt, cfg = getSystemConfig()) {
+    const db = getDb();
+    const openPositions = db.prepare(`SELECT * FROM positions`).all();
+    if (openPositions.length === 0) return 0;
+
+    const timeframe = cfg.candleTimeframe || '1hour';
+    const barMs = timeframe === '15min' ? 900000 : timeframe === '4hour' ? 14400000 : 3600000;
+    let reconciledCount = 0;
+
+    for (const pos of openPositions) {
+      const effectiveMode = cfg.mode === 'LIVE' && pos.strategy_id === cfg.primaryStrategyId ? 'LIVE' : 'PAPER';
+      if (effectiveMode !== 'PAPER') continue;
+      if (pos.opened_at >= lastHeartbeatAt) continue;
+
+      const bars = db.prepare(`
+        SELECT timestamp, open, high, low, close
+        FROM candles
+        WHERE product_code = ? AND timeframe = ? AND timestamp >= ?
+        ORDER BY timestamp ASC
+      `).all(pos.product_code, timeframe, lastHeartbeatAt);
+
+      if (bars.length === 0) continue;
+
+      let curHighest = pos.highest_price;
+      let curStop = pos.stop_loss;
+      const diag = this.latestRegimeReport.coinDiagnostics?.[pos.product_code];
+      const atrVal = diag?.atr14 || pos.avg_entry_price * 0.02;
+      let closed = false;
+
+      for (const bar of bars) {
+        // 1. Check stop-loss hit first (conservative zero-lookahead ordering)
+        if (curStop > 0 && bar.low <= curStop) {
+          const fillPx = roundPrice(pos.product_code, Math.min(bar.open, curStop));
+          this.recordSellClose(
+            { ...pos, highest_price: curHighest, stop_loss: curStop },
+            fillPx,
+            'MARKET',
+            'オフライン期間中の逆指値 / 建値ストップ約定補完',
+            cfg,
+            'PAPER',
+            { executedAt: bar.timestamp + Math.round(barMs / 2), preAudited: true }
+          );
+          reconciledCount++;
+          closed = true;
+          break;
+        }
+
+        // 2. Check take-profit hit
+        if (pos.take_profit > 0 && bar.high >= pos.take_profit) {
+          const fillPx = roundPrice(pos.product_code, Math.max(bar.open, pos.take_profit));
+          this.recordSellClose(
+            { ...pos, highest_price: curHighest, stop_loss: curStop },
+            fillPx,
+            'MARKET',
+            'オフライン期間中の利確ターゲット到達補完',
+            cfg,
+            'PAPER',
+            { executedAt: bar.timestamp + Math.round(barMs / 2), preAudited: true }
+          );
+          reconciledCount++;
+          closed = true;
+          break;
+        }
+
+        // 3. Ratchet breakeven & trailing stop upward on intra-bar highs
+        if (pos.breakeven_trigger_price > 0 && bar.high >= pos.breakeven_trigger_price) {
+          const beStop = roundPrice(pos.product_code, pos.avg_entry_price * (1 + cfg.feeRate * 2.5));
+          if (beStop > curStop) curStop = beStop;
+        }
+        if (bar.high > curHighest) {
+          curHighest = bar.high;
+          if (pos.trailing_atr_mult > 0) {
+            const candidate = roundPrice(pos.product_code, curHighest - atrVal * pos.trailing_atr_mult);
+            if (candidate > curStop) curStop = candidate;
+          }
+        }
+      }
+
+      if (!closed && (curHighest > pos.highest_price || curStop > pos.stop_loss)) {
+        db.prepare(`UPDATE positions SET highest_price = ?, stop_loss = ?, updated_at = ? WHERE id = ?`)
+          .run(curHighest, curStop, Date.now(), pos.id);
+      }
+    }
+    return reconciledCount;
   }
 
   reconcileReservedCash(cfg = getSystemConfig()) {
@@ -177,7 +287,11 @@ export class TradingEngine {
     const cfg = getSystemConfig();
     const now = Date.now();
 
-    // 0. Real-time Self-Healing Paper Execution Auditor
+    // 0. Record active engine heartbeat & run Real-time Self-Healing Paper Execution Auditor
+    if (!this.lastHeartbeatSavedAt || now - this.lastHeartbeatSavedAt >= 30000) {
+      this.lastHeartbeatSavedAt = now;
+      this.recordHeartbeat(now);
+    }
     this.auditAndHealPaperAnomalies(cfg);
 
     // 1. Process open orders
@@ -1094,15 +1208,16 @@ export class TradingEngine {
     }
   }
 
-  recordSellClose(pos, exitPrice, orderType, reason, cfg, mode) {
+  recordSellClose(pos, exitPrice, orderType, reason, cfg, mode, opts = {}) {
     const db = getDb();
+    const execTs = opts.executedAt || Date.now();
     const now = Date.now();
     const notional = pos.size * exitPrice;
     const exitFee = notional * cfg.feeRate;
     const grossPnl = notional - pos.invested_jpy;
     const netPnl = grossPnl - pos.entry_fee_jpy - exitFee;
     const netReturnPct = pos.invested_jpy > 0 ? (netPnl / pos.invested_jpy) * 100 : 0;
-    const holdMinutes = (now - pos.opened_at) / 60000;
+    const holdMinutes = Math.max(0, (execTs - pos.opened_at) / 60000);
 
     db.exec('BEGIN');
     try {
@@ -1147,8 +1262,8 @@ export class TradingEngine {
         holdMinutes,
         reason,
         JSON.stringify(pos),
-        mode === 'LIVE' ? 1 : 0,
-        now
+        opts.preAudited || mode === 'LIVE' ? 1 : 0,
+        execTs
       );
 
       db.exec('COMMIT');

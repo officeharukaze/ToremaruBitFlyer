@@ -145,6 +145,23 @@ async function runSelfTest() {
   assert.strictEqual(engine.selfHealStats.healedTrades, 1, 'Self-heal counter must record 1 healed trade');
   console.log('✓ [第3防衛線] 異常約定リアルタイム検知＆ポジション・口座残高・ブレーカー自動ロールバック自己修復テスト成功');
 
+  // 3b. [Offline Downtime Gap Reconciliation Test] Verify stop-loss crossed while offline settles at exact historical stop price
+  const offlineStart = Date.now() - 2 * 3600000;
+  db.prepare(`UPDATE positions SET opened_at = ?, stop_loss = 119.50 WHERE strategy_id = 'capitulation_reversion' AND product_code = 'XRP_JPY'`)
+    .run(offlineStart - 3600000);
+  db.prepare(`
+    INSERT OR REPLACE INTO candles (product_code, timeframe, timestamp, open, high, low, close, volume, source)
+    VALUES ('XRP_JPY', '1hour', ?, 120.40, 120.55, 118.90, 119.80, 120000, 'test')
+  `).run(offlineStart);
+  const reconciled = engine.reconcileOfflinePositionExits(offlineStart, cfg);
+  assert.strictEqual(reconciled, 1, 'Should reconcile 1 offline stop-out');
+  const offlineClosedPos = db.prepare(`SELECT * FROM positions WHERE strategy_id = 'capitulation_reversion' AND product_code = 'XRP_JPY'`).get();
+  const offlineTrade = db.prepare(`SELECT * FROM trades WHERE strategy_id = 'capitulation_reversion' AND product_code = 'XRP_JPY' AND side = 'SELL' ORDER BY id DESC LIMIT 1`).get();
+  assert.strictEqual(offlineClosedPos, undefined, 'Offline stop-out position must be closed');
+  assert.strictEqual(offlineTrade.price, 119.5, 'Offline stop-out must fill at exact historical stop price 119.5');
+  assert.strictEqual(offlineTrade.audited, 1, 'Offline-reconciled trade must be marked pre-audited');
+  console.log('✓ [オフライン補完] 停止期間中の逆指値・建値ストップ通過自動補完テスト成功');
+
   // 4. Test Paper Limit Order placement & cancellation
   const limRes = await engine.executeBuySignal(
     'adaptive_ensemble',

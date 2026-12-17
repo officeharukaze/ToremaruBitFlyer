@@ -8,6 +8,9 @@
     "backtest": "node --no-warnings src/scripts/run_backtest.js",
     "sync-data": "node --no-warnings src/scripts/sync_historical.js",
     "restore-sakura": "node --no-warnings src/scripts/restore_from_sakura.js",
+    "service:install": "node --no-warnings src/scripts/manage_service.js install",
+    "service:stop": "node --no-warnings src/scripts/manage_service.js uninstall",
+    "service:status": "node --no-warnings src/scripts/manage_service.js status",
     "test": "node --no-warnings src/scripts/self_test.js"
   }
 }
